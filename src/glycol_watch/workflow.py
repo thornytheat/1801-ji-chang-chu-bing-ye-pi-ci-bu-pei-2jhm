@@ -11,6 +11,7 @@ from .refill_fit.service import deice_fit, deice_paired, deice_local_sensitivity
 from .mix_validation.service import deice_calibrate, deice_evaluate, deice_benchmark, deice_audit_residuals, deice_reliability_points, deice_choose_operating_threshold
 from .tow_drift.service import deice_watch, deice_conditional_population, deice_isolate_mix, deice_paired_historical_reasons, deice_observable_shift_alerts
 from .tanker_load.service import deice_build_plan, deice_judge, deice_affected, deice_reserve_sensitivity, deice_availability_impact
+from .refill_gate.service import deice_area_calibrations, deice_holdout_gates, deice_gate_lookup, deice_refine_candidates
 from .dispatch_receipt.service import deice_fingerprint
 
 deice_DATA = Path(__file__).resolve().parents[2]/'sample_data'
@@ -37,21 +38,35 @@ class Session:
         self.geometry = deice_learn_geometry(deice_training)
         self.model = deice_fit(deice_training)
         self.calibration = deice_calibrate(deice_paired(self.model,cal_rows),deice_CLASSIFICATION)
+        # 分区补醇量区间只由校准窗内、校准截止前已确认的记录拟合；
+        # 迟到记录在 ledger 回放阶段已被 LATE_DELIVERY 排除，不会进入这里。
+        self.area_calibrations = deice_area_calibrations(deice_paired(self.model,cal_rows),self.calibration)
+        self.area_gates = deice_holdout_gates(deice_paired(self.model,audit_rows),self.calibration,self.area_calibrations)
+        self.area_dispatch = deice_gate_lookup(self.area_calibrations,self.area_gates)
         baseline = deice_benchmark([row.target for row in deice_training if not row.censored],deice_CLASSIFICATION)
         self.validation = deice_evaluate(deice_paired(self.model,audit_rows),self.calibration,baseline,deice_CLASSIFICATION)
         self.shift = deice_watch(deice_training,tuple(self.live_signals.values()),self.geometry)
-        self.candidates = tuple(deice_judge(ticket,self.live_signals[ticket.reference],self.calibration,
+        base_candidates = tuple(deice_judge(ticket,self.live_signals[ticket.reference],self.calibration,
                                       deice_support_check(self.live_signals[ticket.reference],self.geometry,
                                                     {row.area for row in deice_training}),self.model)
                                 for ticket in self.replay.live)
+        self.candidates = deice_refine_candidates(
+            base_candidates,self.replay.live,self.area_calibrations,self.area_gates,
+            lambda ticket: self.live_signals[ticket.reference].source_values)
         self.data_key = deice_fingerprint({'payload':self.source.digest,'window':raw_clock,
-                                     'estimator':self.model.describe(),'policy':'glycol_watch-1'})
+                                     'estimator':self.model.describe(),
+                                     'area_calibration':[item.public() for item in self.area_calibrations],
+                                     'area_gates':[item.public() for item in self.area_gates],
+                                     'policy':'glycol_watch-2'})
 
     def evidence(self):
         return {'source': {'delivered':self.source.delivery_count,'accepted':len(self.source.rows),
                             'rejected':len(self.source.rejected),'digest':self.source.digest},
                 'replay':deice_embargo_audit(self.replay),'validation':self.validation.public(),
                 'model':self.model.describe(),'calibration':self.calibration.public(),
+                'area_calibration':[item.public() for item in self.area_calibrations],
+                'area_holdout_gates':[item.public() for item in self.area_gates],
+                'area_dispatch':self.area_dispatch,
                 'geometry':self.geometry.inspect(),'shift':self.shift.public(),'as_of':self.clock.scored.isoformat()}
 
     def diagnostics(self):
